@@ -42,6 +42,7 @@
             ><button :disabled="!selected" @click="editConnection(selected, 'alerts')">
               <IconSvg name="bell" size="15" />告警配置
             </button>
+            <button v-if="tab !== 'overview' && selected" @click="openClusters">集群管理</button>
             <div class="menu-separator"></div>
             <button :disabled="!cluster || busy" @click="collectNow">
               <IconSvg name="refresh" size="15" />立即采集</button
@@ -78,14 +79,14 @@
       >
     </div>
 
-    <div v-if="tab === 'overview' && connections.length" class="overview-scope"><label>监控集群 <select v-model="cluster" class="form-control" @change="changeCluster"><option v-for="c in connections" :key="c.id" :value="String(c.id)">{{ connectionLabel(c) }}</option></select></label><button class="btn btn-ghost cluster-manage" :disabled="!selected" @click="editConnection(selected)"><IconSvg name="settings" size="14" />集群管理</button><span>{{ scopeDescription }}</span><label class="overview-etl">ETL_Date <input v-model="calendarNatural" type="date" aria-label="概览 ETL_Date" @change="resolveCalendarDate" /><small v-if="calendarBusy" role="status">查询交易日历…</small><small v-else-if="calendarMeta" class="etl-date-source">{{ calendarMeta.source==='trading' ? '交易日历' : calendarMeta.source==='instance' ? '实例日期' : '默认日历' }} → {{ date }}</small></label><button v-if="project" class="link-button" :disabled="busy" @click="project = ''; changeProject()">查看全部项目</button><label class="refresh-toggle"><input v-model="autoRefresh" type="checkbox" />每 30 秒自动刷新</label></div>
+    <div v-if="tab === 'overview' && connections.length" class="overview-scope"><label>监控集群 <select v-model="cluster" class="form-control" @change="changeCluster"><option v-for="c in connections" :key="c.id" :value="String(c.id)">{{ connectionLabel(c) }}{{ c.default_cluster ? '（默认）' : '' }}</option></select></label><button class="btn btn-ghost cluster-manage" :disabled="!selected" @click="openClusters"><IconSvg name="settings" size="14" />集群管理</button><span>{{ scopeDescription }}</span><label class="overview-etl">ETL_Date <input v-model="calendarNatural" type="date" aria-label="概览 ETL_Date" @change="resolveCalendarDate" /><small v-if="calendarBusy" role="status">查询交易日历…</small><small v-else-if="calendarMeta" class="etl-date-source">{{ calendarMeta.source==='trading' ? '交易日历' : calendarMeta.source==='instance' ? '实例日期' : '默认日历' }} → {{ date }}</small></label><button v-if="project" class="link-button" :disabled="busy" @click="project = ''; changeProject()">查看全部项目</button><label class="refresh-toggle"><input v-model="autoRefresh" type="checkbox" />每 30 秒自动刷新</label></div>
     <section v-if="tab !== 'overview'" class="card scope-card" aria-label="监控范围">
       <div class="filters scope-filters">
         <label
           >监控集群<select v-model="cluster" class="form-control" @change="changeCluster">
             <option value="">请选择集群</option>
             <option v-for="c in connections" :key="c.id" :value="String(c.id)">
-              {{ connectionLabel(c) }}
+              {{ connectionLabel(c) }}{{ c.default_cluster ? '（默认）' : '' }}
             </option>
           </select></label
         >
@@ -331,9 +332,10 @@
               <tbody>
                 <tr v-for="d in definitionPager.items" :key="d.id">
                   <td>
-                    <button class="link-button name-link" @click="openDefinition(d)">
-                      {{ d.name }}
+                    <button class="link-button name-link" :title="d.name" @click="openDefinition(d)">
+                      {{ workflowTitle(d) }}
                     </button>
+                    <small v-if="d.task_code && d.workflow_description">工作流 · {{ d.workflow_description }}</small>
                   </td>
                   <td class="mono">{{ d.id }}</td>
                   <td>
@@ -448,8 +450,9 @@
               <tbody>
                 <tr v-for="r in instances.items" :key="r.id">
                   <td class="instance-name">
-                    <span class="name-text" :title="r.name">{{ r.name }}</span
-                    ><small class="mono">实例 {{ r.id }}</small
+                    <span class="name-text" :title="r.name">{{ workflowTitle(r) }}</span>
+                    <small v-if="r.task_code && r.workflow_description">工作流 · {{ r.workflow_description }}</small>
+                    <small class="mono">实例 {{ r.id }}</small
                     ><small
                       :title="
                         '工作流 ' +
@@ -992,7 +995,7 @@
       title="工作流任务节点"
       @close="taskInstance = null"
       ><template v-if="taskInstance"
-        ><h3>{{ taskInstance.name }}</h3>
+        ><h3 :title="taskInstance.name">{{ workflowTitle(taskInstance) }}</h3>
         <p v-if="taskError" role="alert">{{ taskError }}</p>
         <p v-if="taskLoading">正在读取任务节点…</p>
         <div class="table-wrap">
@@ -1031,6 +1034,30 @@
           :total="taskPager.total"
           label="任务节点" /></template
     ></DetailDrawer>
+    <DetailDrawer :open="clustersOpen" title="集群管理" id="ds-clusters" presentation="modal"
+      :show-footer="false" @close="closeClusters">
+      <p class="muted">所有用户进入监控中心时优先显示默认集群，手动切换不会更改默认设置。</p>
+      <p v-if="clusterError" role="alert" class="text-danger">{{ clusterError }}</p>
+      <div v-for="c in connections" :key="c.id" class="ds-cluster-row">
+        <div><strong>{{ connectionLabel(c) }}</strong>
+          <span v-if="c.default_cluster" class="badge badge-up">默认监控</span>
+          <small v-if="String(c.id) === cluster">当前查看</small>
+        </div>
+        <div v-if="removing === c.id" class="ds-cluster-confirm">
+          <p>确认删除「{{ connectionLabel(c) }}」的监控连接？将停止采集并删除关联的监控配置，无法撤销。DolphinScheduler 中的工作流和任务不受影响。</p>
+          <p v-if="c.default_cluster && connections.length > 1">删除后将默认监控「{{ connectionLabel(connections.find(item => item.id !== c.id)) }}」。</p>
+          <button class="btn btn-ghost" :disabled="clusterSaving" @click="removing = null">取消</button>
+          <button class="btn btn-danger" :disabled="clusterSaving" @click="updateCluster(c, true)">确认删除</button>
+        </div>
+        <div v-else class="ds-cluster-actions">
+          <button class="btn btn-ghost" :disabled="clusterSaving" @click="editCluster(c)">连接设置</button>
+          <button v-if="!c.default_cluster" class="btn btn-ghost" :disabled="clusterSaving"
+            @click="updateCluster(c, false)">设为默认</button>
+          <button class="btn btn-ghost text-danger" :disabled="clusterSaving" @click="removing = c.id">删除集群</button>
+        </div>
+      </div>
+      <button class="btn btn-primary" :disabled="clusterSaving" @click="editCluster(null)">新增连接</button>
+    </DetailDrawer>
     <DolphinConnectionDialog
       :open="connectionOpen"
       :connection="connectionForm"
@@ -1427,7 +1454,7 @@ const filteredIncidents = computed(() =>
         Number(i.active) === { active: 1, recovered: 0, aggregated: 2 }[incidentFilter.value])
   )
 )
-const definitionPager = usePagination(definitions, [project]),
+const definitionPager = ref({page:1,pageSize:10,total:0,items:[]}),
   incidentPager = usePagination(filteredIncidents, [project, incidentFilter])
 const collectionFresh = (c) =>
   c?.fresh !== undefined
@@ -1464,8 +1491,11 @@ async function guarded(fn) {
     error.value = e.message
   }
 }
+watch(() => [definitionPager.value.page,definitionPager.value.pageSize], () => { if(tab.value==='projects')loadDefinitions() })
+const pageRequests=new Set()
 async function call(path, params = {}, method = 'GET', body) {
-  return api.dolphinMonitor(cluster.value, path, params, method, body)
+  const controller=new AbortController();pageRequests.add(controller)
+  try{return await api.dolphinMonitor(cluster.value,path,params,method,body,controller.signal)}finally{pageRequests.delete(controller)}
 }
 async function load() {
   if (!cluster.value || calendarBusy.value || calendarError.value) return
@@ -1493,7 +1523,7 @@ async function load() {
     dashboard.value = data
     appliedSignature.value = signature
     appliedScope.value = scope
-    if (data.project_options) projectOptions.value = data.project_options
+    if (data.project_options || !params.project) projectOptions.value = data.project_options || data.projects || []
     incidents.value = events
     rules.value = configured
     if (tab.value === 'instances') await queryInstances(false)
@@ -1542,10 +1572,19 @@ async function changeCluster() {
     settings.value = {}
   }
   updateRange()
-  await guarded(async () => {
-    ;[users.value, projectOptions.value] = await Promise.all([call('/users'), call('/projects')])
+  projectOptions.value = []
+  users.value = []
+  const current = generation
+  if (!cluster.value) {
+    busy.value = false
+    return
+  }
+  const pendingUsers = call('/users').then(rows => {
+    if (current === generation) users.value = rows
+  }).catch(e => {
+    if (current === generation) error.value = e.message
   })
-  await load()
+  await Promise.all([load(), pendingUsers])
 }
 const tasks = ref([]),
   taskInstance = ref(null),
@@ -1608,6 +1647,50 @@ function openInstances(p, nextState = '', instanceKind = 'workflow_instance') {
   state.value = nextState
   tab.value = 'instances'
   applyFilters()
+}
+const clustersOpen = ref(false), clusterSaving = ref(false), removing = ref(null), clusterError = ref('')
+function openClusters() {
+  closeManagement()
+  clusterError.value = ''
+  removing.value = null
+  clustersOpen.value = true
+}
+function closeClusters() {
+  if (!clusterSaving.value) clustersOpen.value = false
+}
+async function editCluster(c) {
+  closeClusters()
+  await nextTick()
+  editConnection(c)
+}
+function preferredCluster() {
+  return String(connections.value.find(c => c.default_cluster)?.id || connections.value[0]?.id || '')
+}
+async function updateCluster(c, deleting) {
+  if (clusterSaving.value) return
+  clusterSaving.value = true
+  clusterError.value = ''
+  try {
+    connections.value = await (deleting ? api.deleteDolphinConnection(c.id) : api.defaultDolphinConnection(c.id))
+    removing.value = null
+    notice.value = deleting ? '已删除监控连接 ' + connectionLabel(c) : '已将 ' + connectionLabel(c) + ' 设为默认监控集群'
+    if (!selected.value) {
+      pageRequests.forEach(controller => controller.abort())
+      cluster.value = preferredCluster()
+      incidents.value = []
+      rules.value = []
+      dates.value = []
+      definitionPager.value.items = []
+      definitionPager.value.total = 0
+      tab.value = 'overview'
+      await changeCluster()
+    }
+    clustersOpen.value = false
+  } catch (e) {
+    clusterError.value = e.message
+  } finally {
+    clusterSaving.value = false
+  }
 }
 function editConnection(c, mode = 'connection') {
   closeManagement()
@@ -1686,11 +1769,13 @@ async function loadDefinitions() {
   definitionLoading.value = true
   await guarded(async () => {
     const [rows, auth] = await Promise.all([
-      call('/definitions', { project: p, kind: k }),
+      call('/definitions', { project: p, kind: k, page:definitionPager.value.page, page_size:definitionPager.value.pageSize }),
       call('/projects/' + p + '/authorizations'),
     ])
     if (q === definitionGeneration && id === cluster.value && p === project.value) {
-      definitions.value = rows
+      definitions.value = rows.items
+      definitionPager.value.items=rows.items
+      definitionPager.value.total=rows.total
       authorizations.value = auth
     }
   })
@@ -1909,6 +1994,11 @@ const projectScopeKey = computed(() => {
   ])
 })
 const number = (v) => (v == null ? '未知' : Number(v).toLocaleString('zh-CN'))
+function workflowTitle(row) {
+  if (row.task_code) return row.name || row.task_code
+  return row.workflow_description?.trim() || row.description?.trim() || row.name || row.definition_code
+}
+
 const projectLabel = (p) => p?.description?.trim() || p?.name || p?.id || '全部项目'
 const timeOnly = (value) => value?.split(' ')[1]?.split('.')[0] || value || '—'
 const scopeDescription = computed(() => {
@@ -2094,11 +2184,10 @@ onMounted(async () => {
     ])
     cluster.value = String(
       connections.value.find((c) => String(c.id) === String(route.query.edit))?.id ||
-        connections.value[0]?.id ||
-        ''
+        preferredCluster()
     )
     if (cluster.value) await changeCluster()
-    if (route.query.edit && selected.value) editConnection(selected.value)
+    if (String(route.query.edit) === cluster.value && selected.value) editConnection(selected.value)
   })
   timer = setInterval(() => {
     if (
@@ -2108,6 +2197,7 @@ onMounted(async () => {
       !editingRule.value &&
       !connectionOpen.value &&
       !managementOpen.value &&
+      !clustersOpen.value &&
       !incidentDetail.value &&
       !historyNode.value &&
       !logTask.value &&
@@ -2125,6 +2215,7 @@ onBeforeUnmount(() => {
   queryGeneration++
   definitionGeneration++
   clearInterval(timer)
+  pageRequests.forEach(c=>c.abort());pageRequests.clear()
   document.removeEventListener('pointerdown', outsideManagement)
   window.removeEventListener('resize', resizeChart)
   chart?.dispose()

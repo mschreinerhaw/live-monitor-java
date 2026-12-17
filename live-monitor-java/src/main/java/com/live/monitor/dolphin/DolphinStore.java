@@ -71,29 +71,59 @@ public class DolphinStore {
         jdbc.execute(
                 (org.springframework.jdbc.core.ConnectionCallback<Void>)
                         connection -> {
-                            boolean exists = false;
-                            try (java.sql.ResultSet r =
-                                    connection
-                                            .getMetaData()
-                                            .getIndexInfo(
-                                                    connection.getCatalog(),
-                                                    null,
-                                                    "ds_entity",
-                                                    false,
-                                                    false)) {
-                                while (r.next())
-                                    if ("ds_entity_project_idx"
-                                            .equalsIgnoreCase(r.getString("INDEX_NAME")))
-                                        exists = true;
+                            Set<String> columns = new HashSet<>();
+                            try (java.sql.Statement st = connection.createStatement();
+                                 java.sql.ResultSet rs = st.executeQuery("SELECT * FROM ds_entity WHERE 1=0")) {
+                                for (int i=1; i<=rs.getMetaData().getColumnCount(); i++)
+                                    columns.add(rs.getMetaData().getColumnName(i).toLowerCase(Locale.ROOT));
                             }
-                            if (!exists)
-                                try (java.sql.Statement statement = connection.createStatement()) {
-                                    statement.execute(
-                                            "CREATE INDEX ds_entity_project_idx ON"
-                                                    + " ds_entity(cluster_id,kind,project_code)");
-                                }
+                            for (String column : Arrays.asList("start_time", "task_code"))
+                                if (!columns.contains(column))
+                                    try (java.sql.Statement st = connection.createStatement()) {
+                                        st.execute("ALTER TABLE ds_entity ADD COLUMN " + column + " VARCHAR(64)");
+                                    }
+                            Set<String> indexes = new HashSet<>();
+                            java.sql.DatabaseMetaData meta = connection.getMetaData();
+                            String table = meta.storesUpperCaseIdentifiers() ? "DS_ENTITY" : "ds_entity";
+                            try (java.sql.ResultSet rs = meta.getIndexInfo(connection.getCatalog(), null, table, false, false)) {
+                                while (rs.next())
+                                    indexes.add(Objects.toString(rs.getString("INDEX_NAME"), "").toLowerCase(Locale.ROOT));
+                            }
+                            Map<String,String> required = new LinkedHashMap<>();
+                            required.put("ds_entity_project_idx", "cluster_id,kind,project_code");
+                            required.put("ds_entity_time_idx", "kind,start_time,cluster_id");
+                            required.put("ds_entity_child_idx", "cluster_id,kind,workflow_instance_id");
+                            required.put("ds_entity_state_idx", "cluster_id,kind,state");
+                            for (Map.Entry<String,String> index : required.entrySet())
+                                if (!indexes.contains(index.getKey()))
+                                    try (java.sql.Statement st = connection.createStatement()) {
+                                        st.execute("CREATE INDEX " + index.getKey() + " ON ds_entity(" + index.getValue() + ")");
+                                    }
                             return null;
                         });
+        // Resume after interrupted upgrades without loading historical payloads together.
+        while (Boolean.TRUE.equals(tx.execute(status -> {
+            List<Map<String,Object>> batch = jdbc.queryForList(
+                    "SELECT cluster_id,kind,object_id,payload FROM ds_entity WHERE start_time IS NULL"
+                    + " AND kind IN ('workflow_instance','task_instance') LIMIT 500");
+            for (Map<String,Object> item : batch) {
+                Map<String,Object> row = decode(item.get("payload").toString());
+                jdbc.update("UPDATE ds_entity SET start_time=?,task_code=? WHERE cluster_id=? AND kind=?"
+                        + " AND object_id=? AND start_time IS NULL", indexedTime(row),
+                        Objects.toString(row.get("task_code"), ""), item.get("cluster_id"), item.get("kind"), item.get("object_id"));
+            }
+            return batch.size() == 500;
+        }))) { /* next batch */ }
+    }
+
+    private static String indexedTime(Map<String,Object> row) {
+        String value = Objects.toString(row.get("start_time"), "");
+        if (value.isEmpty()) return "";
+        try {
+            return DolphinCollector.parse(value).format(DolphinCollector.TIME);
+        } catch (java.time.DateTimeException invalid) {
+            return "";
+        }
     }
 
     public String encode(Object value) {
@@ -137,6 +167,20 @@ public class DolphinStore {
                 args);
     }
 
+    List<Map<String,Object>> alertCandidates(long cluster, String kind, String project, boolean failures) {
+        List<String> states = new ArrayList<>(DolphinCollector.ACTIVE);
+        if (failures) states.add("FAILURE");
+        List<Object> args = new ArrayList<>(Arrays.asList(cluster, kind));
+        args.addAll(states);
+        String where = " AND state IN (" + String.join(",", Collections.nCopies(states.size(), "?")) + ")";
+        if (project != null) {
+            where += " AND project_code=?";
+            args.add(project);
+        }
+        return jdbc.query("SELECT payload FROM ds_entity WHERE cluster_id=? AND kind=?" + where,
+                (rs, n) -> decode(rs.getString(1)), args.toArray());
+    }
+
     public Map<String, Object> entity(long cluster, String kind, String id) {
         List<String> rows =
                 jdbc.queryForList(
@@ -161,13 +205,15 @@ public class DolphinStore {
         int count =
                 jdbc.update(
                         "UPDATE ds_entity SET"
-                            + " project_code=?,workflow_code=?,workflow_instance_id=?,state=?,etl_date=?,payload=?,observed_at=?"
+                            + " project_code=?,workflow_code=?,workflow_instance_id=?,state=?,etl_date=?,start_time=?,task_code=?,payload=?,observed_at=?"
                             + " WHERE cluster_id=? AND kind=? AND object_id=?",
                         project,
                         workflow,
                         instance,
                         state,
                         date,
+                        indexedTime(row),
+                        Objects.toString(row.get("task_code"), ""),
                         payload,
                         now,
                         cluster,
@@ -176,8 +222,8 @@ public class DolphinStore {
         if (count == 0)
             jdbc.update(
                     "INSERT INTO"
-                        + " ds_entity(cluster_id,kind,object_id,project_code,workflow_code,workflow_instance_id,state,etl_date,payload,observed_at)"
-                        + " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        + " ds_entity(cluster_id,kind,object_id,project_code,workflow_code,workflow_instance_id,state,etl_date,start_time,task_code,payload,observed_at)"
+                        + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     cluster,
                     kind,
                     id,
@@ -186,6 +232,8 @@ public class DolphinStore {
                     instance,
                     state,
                     date,
+                    indexedTime(row),
+                    Objects.toString(row.get("task_code"), ""),
                     payload,
                     now);
     }
@@ -428,6 +476,13 @@ public class DolphinStore {
                         .withSecond(0)
                         .withNano(0)
                         .format(MonitorTime.TEXT_TIME);
+        // Bound catch-up work to one complete hour; never split an hourly average.
+        String oldest = jdbc.queryForObject(
+                "SELECT MIN(sampled_at) FROM ds_node_sample WHERE cluster_id=? AND sampled_at<?",
+                String.class, cluster, cutoff);
+        if (oldest == null) return;
+        cutoff = DolphinCollector.parse(oldest).withMinute(0).withSecond(0).plusHours(1)
+                .format(MonitorTime.TEXT_TIME);
         List<Map<String, Object>> source =
                 jdbc.queryForList(
                         "SELECT node_key,sampled_at,payload FROM ds_node_sample WHERE cluster_id=?"

@@ -6,15 +6,22 @@ async function backend(page,options={}){
   if(p.startsWith('/api/calendars/')){if(options.calendarFailure)return route.fulfill({status:503,json:{message:'calendar offline'}});if(options.calendarDelay && u.searchParams.get('natural_date')==='20260101')await new Promise(resolve=>setTimeout(resolve,500));const natural=u.searchParams.get('natural_date')||'';body=options.calendarAmbiguous?{status:'AMBIGUOUS',values:[20251230,20251231]}:options.calendarMissing?{status:'MISSING',values:[]}:{status:'RESOLVED',etl_date:options.calendarMapped || (natural==='20260101'?'2025-12-31':natural.slice(0,4)+'-'+natural.slice(4,6)+'-'+natural.slice(6)),values:[]};}
   else if(p==='/api/alert-contacts')body=options.contacts||[];
   else if(p==='/api/auth/me')body={authenticated:true,user_id:'admin',admin:true,name:'admin'};
-  else if(p==='/api/dolphinscheduler/connections')body=[{id:7,service_name:'测试集群',config_json:JSON.stringify(options.config || {}),check_interval:60}];
+  else if(options.clusters && p.endsWith('/connections/8/default') && r.method()==='PUT'){
+    body=options.clusters=options.clusters.map(c=>({...c,default_cluster:c.id===8}))
+  }
+  else if(options.clusters && p.includes('/connections/') && r.method()==='DELETE'){
+    body=options.clusters=options.clusters.filter(c=>!p.endsWith('/'+c.id))
+    if(body.length)body[0].default_cluster=true
+  }
+  else if(p==='/api/dolphinscheduler/connections')body=options.clusters || [{id:7,service_name:'测试集群',config_json:JSON.stringify(options.config || {}),check_interval:60}];
   else if(p==='/api/dolphinscheduler/connections/7'&&r.method()==='PUT'){options.config=r.postDataJSON().config;body={id:7};}
   else if(p==='/api/alert-groups')body=options.groups || [{id:2,group_name:'业务运维'}];
   else if(p.endsWith('/monitor/summary'))body={project_count:1,online_workflows:2,task_definitions:12,not_executed_workflows:0,pending_deliveries:0,enterprise_enabled:true,projects:[project],workflow_statistics:{total:3,running:1,success:1,failed:1,waiting:0},collection:['inventory','runtime','users','resources'].map(lane=>({lane,last_success:now,failures:0})),nodes:[{id:'masters:node:5678',role:'masters',host:'node',cpu_percent:20,host_memory_percent:60,jvm_available:false,online:true,heartbeat:now,waiting_tasks:0,execution_threads:0}],databases:[]};
   else if(p.endsWith('/monitor/projects'))body=[project];
   else if(p.endsWith('/monitor/users'))body=[{id:1,userName:'alice'}];
-  else if(p.endsWith('/monitor/definitions'))body=[{id:'77',definition_code:'77',name:'业务工作流',releaseState:'ONLINE',scheduleReleaseState:'OFFLINE',task_count:12,userName:'scheduler-owner'}];
+  else if(p.endsWith('/monitor/definitions'))body={total:1,items:[{id:'77',definition_code:'77',name:'release-integration-77',workflow_description:'业务工作流',releaseState:'ONLINE',scheduleReleaseState:'OFFLINE',task_count:12,userName:'scheduler-owner'}]};
   else if(p.endsWith('/authorizations'))body=[{id:'123:1',userName:'alice'}];
-  else if(p.endsWith('/monitor/instances'))body={items:[{id:'10',name:'业务实例',definition_code:'77',etl_date:'2026-11-13',etl_date_source:'task_parameters',state:'SUCCESS'}],page:1,total:1};
+  else if(p.endsWith('/monitor/instances'))body={items:[{id:'10',name:'release-integration-77-1',workflow_description:'业务实例',definition_code:'77',etl_date:'2026-11-13',etl_date_source:'task_parameters',state:'SUCCESS'}],page:1,total:1};
   else if(p.endsWith('/monitor/business-dates'))body=[{etl_date:'2026-11-13',total:1,success:1,running:0,failed:0,waiting:0,unfinished:0}];
   else if(p.endsWith('/config'))body={...project.config,...r.postDataJSON()};
   else if(p.endsWith('/monitor/test'))body={project_count:1,status:'connected'};
@@ -41,6 +48,7 @@ test('single DolphinScheduler monitor project drilldown preserves owner mapping 
 test('first screen fits key health and opens details on a separate screen',async({page})=>{
  const {requests,errors}=await backend(page,{multiple:true});await page.setViewportSize({width:1366,height:768});await page.goto('/#/dolphinscheduler');
  await expect(page.locator('.metric').first()).toBeEnabled();await expect(page.locator('.project-table')).toHaveCount(0);await expect(page.locator('.project-health-card')).toHaveCount(2);
+ expect(requests.filter(r=>r.path.endsWith('/monitor/projects'))).toHaveLength(0);
  await expect(page.getByRole('tablist')).toHaveCount(0);await expect(page.getByLabel('项目',{exact:true})).toHaveCount(0);
  const bounds=await page.locator('.resource-summary').boundingBox();expect(bounds.y+bounds.height).toBeLessThanOrEqual(768);
  await page.locator('.attention-item').filter({hasText:'业务项目'}).click();await expect(page).toHaveURL(/view=details/);
@@ -84,7 +92,7 @@ test('project and business date apply to summary and instances together',async({
  expect(errors).toEqual([]);
 })
 test('business date filters and missing JVM are explicit, including on mobile',async({page})=>{
- const {requests,errors}=await backend(page);await page.goto('/#/dolphinscheduler');await details(page);await page.getByRole('tab',{name:'任务运行明细'}).click();await expect(page.getByRole('row').filter({hasText:'业务实例'})).toBeVisible();await page.getByLabel('业务日期',{exact:true}).fill('2026-11-13');await page.getByRole('button',{name:'查询',exact:true}).click();await expect.poll(()=>requests.some(r=>r.query.etl_date==='2026-11-13')).toBe(true);
+ const {requests,errors}=await backend(page);await page.goto('/#/dolphinscheduler');await details(page);await page.getByRole('tab',{name:'任务运行明细'}).click();await expect(page.getByRole('row').filter({hasText:'业务实例'})).toBeVisible();await expect(page.locator('.instance-name .name-text').first()).toHaveAttribute('title','release-integration-77-1');await page.getByLabel('业务日期',{exact:true}).fill('2026-11-13');await page.getByRole('button',{name:'查询',exact:true}).click();await expect.poll(()=>requests.some(r=>r.query.etl_date==='2026-11-13')).toBe(true);
  await details(page);await page.getByRole('tab',{name:'集群资源'}).click();await expect(page.getByRole('cell',{name:'60.0%',exact:true})).toBeVisible();await expect(page.getByRole('cell',{name:'不可用',exact:true})).toBeVisible();
  await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
 })
@@ -223,4 +231,31 @@ test('project cards default to eight, fill the last row, and abnormal task badge
  const {requests,errors}=await backend(page,{manyProjects:true});await page.goto('/#/dolphinscheduler');await expect(page.locator('.project-health-card')).toHaveCount(8);await expect(page.getByLabel('项目健康每页条数')).toHaveValue('8');
  await page.getByRole('navigation',{name:'项目健康分页'}).getByRole('button',{name:'末页',exact:true}).click();await expect(page.locator('.project-health-card')).toHaveCount(3);
  await page.locator('.failure-indicator').first().click();await expect.poll(()=>requests.some(r=>r.path.endsWith('/monitor/instances')&&r.query.kind==='task_instance'&&r.query.state==='FAILURE')).toBe(true);expect(errors).toEqual([]);
+})
+
+test('cluster management persists the default and confirms deletion through the empty state',async({page})=>{
+ const {requests,errors}=await backend(page,{clusters:[{id:7,service_name:'一号集群'},{id:8,service_name:'二号集群'}]})
+ await page.goto('/#/dolphinscheduler')
+ const manage=page.getByRole('button',{name:'集群管理',exact:true})
+ const selection=page.locator('.overview-scope select')
+ await manage.click()
+ await page.locator('.ds-cluster-row').filter({hasText:'二号集群'}).getByText('设为默认').click()
+ await expect(page.getByRole('dialog')).toHaveCount(0)
+ await expect(selection).toHaveValue('7')
+ await page.reload()
+ await expect(selection).toHaveValue('8')
+ await manage.click()
+ const target=page.locator('.ds-cluster-row').filter({hasText:'二号集群'})
+ await target.getByText('删除集群').click()
+ await target.getByText('取消').click()
+ expect(requests.filter(r=>r.method==='DELETE')).toHaveLength(0)
+ await target.getByText('删除集群').click()
+ await target.getByRole('button',{name:'确认删除',exact:true}).click()
+ await expect(selection).toHaveValue('7')
+ await manage.click()
+ await page.getByText('删除集群',{exact:true}).click()
+ await page.getByText('确认删除',{exact:true}).click()
+ await expect(page.getByRole('heading',{name:'连接你的 DolphinScheduler 集群'})).toBeVisible()
+ expect(requests.filter(r=>r.method==='DELETE')).toHaveLength(2)
+ expect(errors).toEqual([])
 })

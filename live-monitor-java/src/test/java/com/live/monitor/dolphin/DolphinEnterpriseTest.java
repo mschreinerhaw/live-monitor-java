@@ -238,7 +238,7 @@ class DolphinEnterpriseTest {
         assertEquals(
                 "2020-01-01 00:00:00",
                 ((Map<?, ?>)
-                                ((List<?>) controller.definitions(7, "123", "workflow_definition"))
+                                ((List<?>) ((Map<?,?>)controller.definitions(7, "123", "workflow_definition",1,20)).get("items"))
                                         .get(0))
                         .get("last_collected_run"));
         Map<?, ?> second =
@@ -325,6 +325,101 @@ class DolphinEnterpriseTest {
 
     HttpServer server;
     ObjectMapper json = new ObjectMapper();
+    @Test
+    void migrationResumesAndPagingOnlyDecodesRequestedRows() {
+        Map<String,Object> row = new HashMap<>();
+        row.put("project_code", "123");
+        row.put("task_code", "9");
+        row.put("etl_date", "2026-11-13");
+        for (int i = 0; i < 3; i++) {
+            row.put("id", "item" + i);
+            row.put("state", i == 2 ? "SUCCESS" : "FAILURE");
+            row.put("start_time", "2026-11-13 10:00:0" + i);
+            store.save(7, "task_instance", row);
+        }
+        store.jdbc().update("UPDATE ds_entity SET start_time=NULL,task_code=NULL WHERE object_id='item2'");
+        store.migrate();
+        store.migrate();
+        // A malformed payload outside this page must not be parsed for counts or dates.
+        store.jdbc().update("UPDATE ds_entity SET payload='bad' WHERE object_id='item0'");
+        DolphinRunQuery query = new DolphinRunQuery(store, 7, "task_instance", null, "123");
+        query.filter(null, "9", null, null, null, null);
+        assertEquals(3, query.statistics().get("total"));
+        assertEquals(2, query.dates().get(0).get("retry_attempts"));
+        assertEquals(100.0, query.dates().get(0).get("completion_rate"));
+        assertEquals("item2", query.page(1, 0).get(0).get("id"));
+    }
+
+    @Test
+    void failedRuntimeStillExpiresHistoryAndBacksOff() {
+        Map<String,Object> row = new HashMap<>();
+        row.put("id", "old");
+        row.put("state", "SUCCESS");
+        store.save(7, "task_instance", row);
+        row.put("id", "active");
+        row.put("state", "RUNNING_EXECUTION");
+        store.save(7, "task_instance", row);
+        store.jdbc().update("UPDATE ds_entity SET observed_at='2000-01-01 00:00:00'");
+        fail = true;
+        collector.collect(service, "runtime");
+        assertNull(store.entity(7, "task_instance", "old"));
+        assertNotNull(store.entity(7, "task_instance", "active"));
+        assertEquals(60, DolphinCollector.retryDelay(30, store.collection(7, "runtime")));
+        assertEquals(900, DolphinCollector.retryDelay(30, Collections.singletonMap("failures", 50)));
+        assertEquals(30, DolphinCollector.retryDelay(30, Collections.emptyMap()));
+    }
+
+    @Test
+    void inventoryDescriptionsResolveHistoricalInstancesWithoutMetadataDatabase() {
+        collector.collect(service, "runtime");
+        collector.collect(service, "inventory");
+        collector.collect(service, "inventory");
+        DolphinEnterpriseController controller = new DolphinEnterpriseController(
+                store, api, collector, mock(com.live.monitor.mapper.AlertMapper.class));
+        for (String kind : Arrays.asList("workflow_instance", "task_instance")) {
+            Map<?,?> response = (Map<?,?>) controller.instances(7, kind, "123", null, null,
+                    null, null, null, null, 1, 20);
+            Map<?,?> item = (Map<?,?>) ((List<?>) response.get("items")).get(0);
+            assertEquals("早上九点采集上一日数据", item.get("workflow_description"));
+            assertNotEquals(item.get("name"), item.get("workflow_description"));
+        }
+        Map<String,Object> definition = store.entity(7, "workflow_definition", "77");
+        definition.put("description", "  ");
+        DolphinNames.localDescriptions(store, 7, Collections.singletonList(definition), true);
+        assertNull(definition.get("workflow_description"));
+        assertEquals("workflow", definition.get("name"));
+    }
+
+    @Test
+    void clusterDefaultPersistsAndDeletionRequiresAdminAndFallsBack() {
+        com.live.monitor.service.LiveMonitorService monitor = mock(com.live.monitor.service.LiveMonitorService.class);
+        DolphinSchedulerService scheduler = mock(DolphinSchedulerService.class);
+        MonitorService second = new MonitorService();
+        second.id = 8L;
+        second.serviceType = "dolphinscheduler";
+        List<MonitorService> rows = new ArrayList<>(Arrays.asList(service, second));
+        when(monitor.listServices(true)).thenReturn(rows);
+        when(monitor.delete(anyLong())).thenAnswer(call -> rows.removeIf(s -> s.id.equals(call.getArgument(0))));
+        when(scheduler.require(9L)).thenThrow(new IllegalArgumentException("not a scheduler"));
+        DolphinConnections controller =
+                new DolphinConnections(scheduler, monitor, store);
+        javax.servlet.http.HttpSession session = mock(javax.servlet.http.HttpSession.class);
+        assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> controller.delete(7L, session));
+        assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> controller.setDefault(8L, session));
+        com.live.monitor.entity.TUser admin = new com.live.monitor.entity.TUser();
+        admin.userId = "admin";
+        when(session.getAttribute(com.live.monitor.controller.AuthController.SESSION_USER)).thenReturn(admin);
+        assertThrows(IllegalArgumentException.class, () -> controller.delete(9L, session));
+        verify(monitor, never()).delete(anyLong());
+        controller.setDefault(7L, session);
+        controller.setDefault(8L, session);
+        assertFalse(controller.connections().get(0).defaultCluster);
+        assertTrue(controller.connections().get(1).defaultCluster);
+        assertTrue(controller.delete(8L, session).get(0).defaultCluster);
+        assertTrue(controller.delete(7L, session).isEmpty());
+        assertEquals(0, store.jdbc().queryForObject("SELECT COUNT(*) FROM ds_default_cluster", Integer.class));
+    }
+
     DolphinStore store;
     DolphinCollector collector;
     DolphinSchedulerService api;
@@ -374,7 +469,7 @@ class DolphinEnterpriseTest {
                     else if (path.endsWith("/process-definition"))
                         data =
                                 page(
-                                        "[{\"code\":77,\"name\":\"workflow\",\"version\":1,\"releaseState\":\"ONLINE\",\"scheduleReleaseState\":\"OFFLINE\"}]");
+                                        "[{\"code\":77,\"name\":\"workflow\",\"description\":\"  早上九点采集上一日数据  \",\"version\":1,\"releaseState\":\"ONLINE\",\"scheduleReleaseState\":\"OFFLINE\"}]");
                     else if (path.endsWith("/process-definition/77")) {
                         definitionReads++;
                         data =

@@ -594,6 +594,8 @@
   cursor: default;
 }
 .name-link {
+  white-space: normal;
+  text-align: left;
   font-weight: 500;
   max-width: 320px;
   overflow-wrap: anywhere;
@@ -697,9 +699,9 @@
 .name-text {
   display: block;
   max-width: 260px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
   font-weight: 500;
   color: #334155;
 }
@@ -1284,3 +1286,15 @@
 
 /* Static workflow inventory sits directly above project execution charts. */
 .overview-assets{margin-top:16px;margin-bottom:0}.overview-assets .asset-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.overview-side{display:flex}.overview-side .resource-summary{height:100%;box-sizing:border-box;display:flex;flex-direction:column}.overview-side :deep(.role-summary){flex:1;display:flex;flex-direction:column;justify-content:center;gap:14px;min-width:0;padding:16px}.overview-side :deep(.role-title){justify-content:flex-start;gap:10px}.overview-side :deep(.role-values){width:100%;margin:0;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.overview-side :deep(.role-values>div){display:flex;flex-direction:column;gap:6px;min-width:0}.overview-side :deep(.role-values>div>span){white-space:nowrap;font-size:10px}.overview-side :deep(.role-values strong){font-size:16px}.overview-side :deep(.resource-track){width:100%;height:4px;flex:none;margin-top:0}@media(max-width:600px){.overview-assets .asset-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-side :deep(.role-values){grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.overview-side :deep(.role-summary){padding:14px}}
+
+.ds-cluster-row {
+  padding: 16px 0;
+  border-bottom: 1px solid #e2e8f0;
+  overflow-wrap: anywhere;
+}
+.ds-cluster-row:last-of-type { margin-bottom: 16px; }
+.ds-cluster-row small, .ds-cluster-row .badge { margin-left: 8px; }
+.ds-cluster-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ds-cluster-actions .text-danger { color: #b91c1c; }
+.ds-cluster-confirm { padding: 12px; margin-top: 10px; background: #fff7ed; border-radius: 6px; }
+.ds-cluster-confirm .btn-danger { background: #b91c1c; color: white; margin-left: 8px; }

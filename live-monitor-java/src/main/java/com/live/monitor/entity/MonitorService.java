@@ -5,6 +5,9 @@ import java.util.Map;
 
 public class MonitorService {
     public Long id;
+    @com.fasterxml.jackson.annotation.JsonProperty("default_cluster")
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public Boolean defaultCluster;
     public String serviceName;
     public String serviceCategory;
     public String serviceType;

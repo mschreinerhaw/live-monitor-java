@@ -1,6 +1,8 @@
 package com.live.monitor.controller;
 
 import com.live.monitor.dto.ServicePayload;
+import com.live.monitor.dolphin.DolphinConnections;
+import javax.servlet.http.HttpSession;
 import com.live.monitor.entity.MonitorService;
 import com.live.monitor.service.DolphinSchedulerService;
 import com.live.monitor.service.LiveMonitorService;
@@ -15,8 +17,29 @@ import org.springframework.http.HttpStatus;
 public class DolphinSchedulerController {
     private final DolphinSchedulerService ds;
     private final LiveMonitorService monitor;
-    public DolphinSchedulerController(DolphinSchedulerService ds,LiveMonitorService monitor){this.ds=ds;this.monitor=monitor;}
-    @GetMapping("/connections") public List<MonitorService> connections(){List<MonitorService> rows=new ArrayList<>();for(MonitorService s:monitor.listServices(true))if("dolphinscheduler".equals(s.serviceType))rows.add(s);return rows;}
+    private final DolphinConnections clusters;
+
+    public DolphinSchedulerController(DolphinSchedulerService ds, LiveMonitorService monitor, DolphinConnections clusters) {
+        this.ds = ds;
+        this.monitor = monitor;
+        this.clusters = clusters;
+    }
+
+    @GetMapping("/connections")
+    public List<MonitorService> connections() {
+        return clusters.connections();
+    }
+
+    @PutMapping("/connections/{id}/default")
+    public List<MonitorService> setDefault(@PathVariable Long id, HttpSession session) {
+        return clusters.setDefault(id, session);
+    }
+
+    @DeleteMapping("/connections/{id}")
+    public List<MonitorService> delete(@PathVariable Long id, HttpSession session) {
+        return clusters.delete(id, session);
+    }
+
     @PostMapping("/connections") public MonitorService create(@Valid @RequestBody ServicePayload payload){validate(payload,true);return monitor.create(payload);}
     @PutMapping("/connections/{id}") public MonitorService update(@PathVariable Long id,@Valid @RequestBody ServicePayload payload){ds.require(id);validate(payload,false);return monitor.update(id,payload);}
     private void validate(ServicePayload p,boolean create){

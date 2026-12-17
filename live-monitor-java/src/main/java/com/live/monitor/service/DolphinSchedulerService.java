@@ -75,19 +75,34 @@ public class DolphinSchedulerService {
             if(response.code()>=500||response.code()==429)throw new TransientApiException("DolphinScheduler HTTP "+response.code());
             if(!response.isSuccessful())throw new IllegalStateException("DolphinScheduler HTTP "+response.code());
             if(response.body()==null)throw new IllegalStateException("DolphinScheduler empty response");
-            JsonNode root=json.readTree(response.body().string());
+            // Bound decompressed bytes including chunked responses.
+            okio.BufferedSource source = response.body().source();
+            if (source.request(8L * 1024 * 1024 + 1))
+                throw new IllegalStateException("DolphinScheduler response exceeds 8 MiB");
+            JsonNode root=json.readTree(source.inputStream());
             if(!root.has("code")||root.path("code").asInt(-1)!=0||root.path("success").isBoolean()&&!root.path("success").asBoolean())throw new IllegalStateException("DolphinScheduler rejected request; verify Token and project permissions");
             return root.path("data");
         }catch(java.io.IOException e){throw new TransientApiException("DolphinScheduler connection or response error");}
     }
     public List<JsonNode> all(MonitorService s,String path,Map<String,String> filters,long deadline){
+        return all(s, path, filters, deadline, Collections.emptySet());
+    }
+
+    public List<JsonNode> all(MonitorService s, String path, Map<String,String> filters, long deadline,
+                              Set<String> retainedFields) {
         List<JsonNode> rows=new ArrayList<>();Set<String> seen=new HashSet<>();
         for(int page=1;page<=100;page++){
             if(System.nanoTime()>deadline)throw new IllegalStateException("DolphinScheduler collection deadline exceeded; narrow project/time range");
             Map<String,String> params=new LinkedHashMap<>(filters);params.put("pageNo",String.valueOf(page));params.put("pageSize","100");
             JsonNode data=get(s,path,params),list=data.path("totalList");
             if(!list.isArray()||!data.has("total"))throw new IllegalStateException("Unsupported DolphinScheduler pagination response");
-            int added=0;for(JsonNode item:list){String key=item.path("id").asText(item.path("code").asText());if(seen.add(key)){rows.add(item);added++;}}
+            if(list.size()>100)throw new IllegalStateException("DolphinScheduler exceeded requested page size");
+            int added=0;for(JsonNode item:list){String key=item.path("id").asText(item.path("code").asText());if(seen.add(key)){
+                if (!retainedFields.isEmpty() && item.isObject())
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) item).retain(retainedFields);
+                rows.add(item);
+                added++;
+            }}
             long total=data.path("total").asLong();if(rows.size()>=total)return rows;
             if(added==0)throw new IllegalStateException("Incomplete DolphinScheduler page; refresh query");
         }throw new IllegalStateException("DolphinScheduler results exceed 10000 records; narrow project/time range");

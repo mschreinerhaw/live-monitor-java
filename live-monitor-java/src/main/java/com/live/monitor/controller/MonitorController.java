@@ -1,6 +1,8 @@
 package com.live.monitor.controller;
 
 import com.live.monitor.alert.AlertService;
+import com.live.monitor.dolphin.DolphinConnections;
+import javax.servlet.http.HttpSession;
 import com.live.monitor.dto.CheckResult;
 import com.live.monitor.dto.DatabasePreviewPayload;
 import com.live.monitor.dto.RuleTestPayload;
@@ -39,13 +41,17 @@ public class MonitorController {
     private final ApiRuleEvaluator apiRuleEvaluator;
     private final DatabaseMonitorService databaseMonitorService;
 
+    private final DolphinConnections clusters;
+
     public MonitorController(
         LiveMonitorService liveMonitorService,
         MonitorServiceMapper serviceMapper,
         AlertService alertService,
         ApiRuleEvaluator apiRuleEvaluator,
-        DatabaseMonitorService databaseMonitorService
+        DatabaseMonitorService databaseMonitorService,
+        DolphinConnections clusters
     ) {
+        this.clusters = clusters;
         this.liveMonitorService = liveMonitorService;
         this.serviceMapper = serviceMapper;
         this.alertService = alertService;
@@ -164,7 +170,12 @@ public class MonitorController {
 
     @DeleteMapping("/api/services/{serviceId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void deleteService(@PathVariable Long serviceId) {
+    public void deleteService(@PathVariable Long serviceId, HttpSession session) {
+        MonitorService service = serviceMapper.findById(serviceId);
+        if (service != null && "dolphinscheduler".equals(service.serviceType)) {
+            clusters.delete(serviceId, session);
+            return;
+        }
         if (!liveMonitorService.delete(serviceId)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "service not found");
         }

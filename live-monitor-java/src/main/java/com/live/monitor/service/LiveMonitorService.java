@@ -577,7 +577,10 @@ public class LiveMonitorService {
     private void validatePayload(Long currentServiceId, ServicePayload payload) {
         String type = normalizeType(payload.serviceType);
         if ("dolphinscheduler".equals(type)) {
-            try { DolphinSchedulerService.validate(payload.config); }
+            try { DolphinSchedulerService.validate(payload.config);
+                Object metadata=payload.config.get("metadata_database_service_id");
+                if(metadata!=null)databaseConnectionSourceAny(currentServiceId,Long.valueOf(metadata.toString()));
+            }
             catch (IllegalArgumentException e) { throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, e.getMessage()); }
         }
         if (!StringUtils.hasText(type) || !type.matches("[a-z0-9_.-]+")) {

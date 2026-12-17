@@ -40,3 +40,7 @@ CREATE TABLE IF NOT EXISTS ds_node_hourly (
  cluster_id BIGINT NOT NULL, node_key VARCHAR(160) NOT NULL, sampled_at VARCHAR(32) NOT NULL,
  payload TEXT NOT NULL, PRIMARY KEY(cluster_id,node_key,sampled_at)
 );
+
+CREATE TABLE IF NOT EXISTS ds_default_cluster (
+ slot_id INT PRIMARY KEY, cluster_id BIGINT NOT NULL
+);

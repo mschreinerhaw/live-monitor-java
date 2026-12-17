@@ -17,6 +17,8 @@ import java.util.*;
 
 @Service
 public class DolphinAlerts {
+    @org.springframework.beans.factory.annotation.Autowired
+    DolphinNames names;
     final DolphinStore store;
     final DolphinSchedulerService api;
     final AlertService alerts;
@@ -189,10 +191,11 @@ public class DolphinAlerts {
             boolean rootFailure = !offline.isEmpty() && isFresh(cluster, "resources");
             int suppressed = 0;
             List<Map<String, Object>>
-                    instances = store.entities(cluster.id, "workflow_instance", null),
-                    tasks = store.entities(cluster.id, "task_instance", null);
+                    instances = store.alertCandidates(cluster.id, "workflow_instance", null, true),
+                    tasks = store.alertCandidates(cluster.id, "task_instance", null, true);
+            Map<String, Boolean> freshness = new HashMap<>();
             for (Map<String, Object> row : instances) {
-                if (!isProjectFresh(cluster, text(row, "project_code"))) continue;
+                if (!freshness.computeIfAbsent(text(row, "project_code"), code -> isProjectFresh(cluster, code))) continue;
                 if (failed(row)) {
                     if (rootFailure) {
                         suppressed++;
@@ -214,7 +217,7 @@ public class DolphinAlerts {
                     businessIssue(cluster, issues, row, "TIMEOUT", "工作流执行超时");
             }
             for (Map<String, Object> row : tasks) {
-                if (!isProjectFresh(cluster, text(row, "project_code"))) continue;
+                if (!freshness.computeIfAbsent(text(row, "project_code"), code -> isProjectFresh(cluster, code))) continue;
                 if (failed(row)) {
                     int retry = integer(row, "retry_times"), max = integer(row, "max_retry_times");
                     if (retry < max) continue;
@@ -287,7 +290,10 @@ public class DolphinAlerts {
                     if (project.isEmpty()
                             ? !isFresh(cluster, "runtime")
                             : !isProjectFresh(cluster, project)) continue;
-                    List<Map<String, Object>> rows = taskCode.isEmpty() ? instances : tasks;
+                    List<Map<String, Object>> rows = store.jdbc().query(
+                            "SELECT payload FROM ds_entity WHERE cluster_id=? AND kind=? AND etl_date=?",
+                            (rs, n) -> store.decode(rs.getString(1)), cluster.id,
+                            taskCode.isEmpty() ? "workflow_instance" : "task_instance", rule.get("business_date"));
                     List<Map<String, Object>> matching = new ArrayList<>();
                     for (Map<String, Object> row : rows)
                         if ((project.isEmpty() || project.equals(row.get("project_code")))
@@ -396,16 +402,20 @@ public class DolphinAlerts {
         }
         if (!Arrays.asList("WORKFLOW_FAILURE", "TASK_FAILURE", "TIMEOUT").contains(category))
             return true;
-        for (String kind : Arrays.asList("workflow_instance", "task_instance"))
-            for (Map<String, Object> row : store.entities(cluster.id, kind, null)) {
-                String prefix = kind.equals("workflow_instance") ? "workflow:" : "task:";
-                if (hash(category + ":" + prefix + row.get("id"))
-                        .equals(incident.get("incident_key")))
-                    return "TIMEOUT".equals(category)
-                            ? !DolphinCollector.ACTIVE.contains(row.get("state"))
-                            : success(row);
-            }
-        return false;
+        // Legacy incident keys are hashes. Scan only IDs and states, never historical JSON.
+        return Boolean.TRUE.equals(store.jdbc().query(
+                "SELECT kind,object_id,state FROM ds_entity WHERE cluster_id=?"
+                + " AND kind IN ('workflow_instance','task_instance') AND project_code=?",
+                (org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rs -> {
+                    while (rs.next()) {
+                        String prefix = "workflow_instance".equals(rs.getString(1)) ? "workflow:" : "task:";
+                        if (hash(category + ":" + prefix + rs.getString(2)).equals(incident.get("incident_key")))
+                            return "TIMEOUT".equals(category)
+                                    ? !DolphinCollector.ACTIVE.contains(rs.getString(3))
+                                    : success(Collections.singletonMap("state", rs.getString(3)));
+                    }
+                    return false;
+                }, cluster.id, text(incident, "project_code")));
     }
 
     boolean isFresh(MonitorService s, String lane) {
@@ -473,6 +483,7 @@ public class DolphinAlerts {
                                         + ":"
                                         + (task.isEmpty() ? "workflow:" : "task:")
                                         + row.get("id")));
+        detail.put("definition_code",workflow);
         detail.put("member_kind", task.isEmpty() ? "workflow_instance" : "task_instance");
         detail.put("member_id", row.get("id"));
     }
@@ -597,6 +608,14 @@ public class DolphinAlerts {
         }
         if (!active && issue.get("group_ids") != null)
             targets = store.groups(issue.get("group_ids").toString());
+        String supplement="";
+        if(names!=null)try {
+            Map<String,Object> row=new HashMap<>(issue);
+            DolphinNames.localDescriptions(store, cluster.id, Collections.singletonList(row), false);
+            names.enrich(cluster.id,Collections.singletonList(row),false);
+            supplement="；项目 "+text(row,"project_name")+"；工作流 "+text(row,"workflow_name");
+        }catch(Exception ignored){}
+        final String metadata=supplement;
         final List<Long> route = targets;
         store.transaction()
                 .execute(
@@ -635,7 +654,7 @@ public class DolphinAlerts {
                             result.eventType = "DS_" + issue.get("category");
                             result.message =
                                     (active ? "异常：" : "恢复：")
-                                            + issue.get("message")
+                                            + issue.get("message") + metadata
                                             + "；主要责任人 "
                                             + (ownerKnown ? pc.get("primary_owner") : "未配置，转交默认运维组")
                                             + "；备用责任人 "

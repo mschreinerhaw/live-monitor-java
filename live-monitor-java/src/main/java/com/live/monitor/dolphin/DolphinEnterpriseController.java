@@ -21,6 +21,8 @@ import javax.servlet.http.HttpSession;
 @RestController
 @RequestMapping({"/api/dolphinscheduler/{id}/enterprise", "/api/dolphinscheduler/{id}/monitor"})
 public class DolphinEnterpriseController {
+    @org.springframework.beans.factory.annotation.Autowired
+    DolphinNames names;
     final DolphinStore store;
     final DolphinSchedulerService api;
     final DolphinCollector collector;
@@ -91,10 +93,14 @@ public class DolphinEnterpriseController {
 
     @GetMapping("/dashboard")
     public Object dashboard(@PathVariable long id) {
+        return dashboardData(id, null, null, null, null);
+    }
+
+    private Map<String,Object> dashboardData(long id, String project, String date, String start, String end) {
         MonitorService s = api.require(id);
         List<Map<String, Object>> collections = collectionStates(id);
         Map<String, Object> result = new LinkedHashMap<>();
-        List<Map<String, Object>> projects = projectRows(id);
+        List<Map<String, Object>> projects = projectRows(id, project, date, start, end);
         result.put("projects", projects);
         result.put("collection", collections);
         result.put("nodes", store.entities(id, "node", null));
@@ -112,22 +118,18 @@ public class DolphinEnterpriseController {
                                 .filter(r -> "ONLINE".equals(r.get("releaseState")))
                                 .count()
                         : null);
-        result.put(
-                "task_definitions",
-                hasSuccess(id, "inventory") ? scoped(id, "task_definition", null).size() : null);
-        result.put(
-                "workflow_statistics",
-                hasSuccess(id, "runtime")
-                        ? statistics(scoped(id, "workflow_instance", null))
-                        : null);
-        result.put(
-                "task_statistics",
-                hasSuccess(id, "runtime") ? statistics(scoped(id, "task_instance", null)) : null);
+        String scope = Objects.toString(api.config(s).get("project_codes"), "");
+        result.put("task_definitions", hasSuccess(id, "inventory")
+                ? new DolphinRunQuery(store, id, "task_definition", project, scope).count() : null);
+        boolean runtime = hasSuccess(id, "runtime");
+        for (String kind : Arrays.asList("workflow", "task")) {
+            DolphinRunQuery query = new DolphinRunQuery(store, id, kind + "_instance", project, scope);
+            query.filter(null, null, null, date, start, end);
+            result.put(kind + "_statistics", runtime ? query.statistics() : null);
+        }
         result.put(
                 "active_incidents",
-                store.incidents(id).stream()
-                        .filter(r -> DolphinAlerts.integer(r, "active") == 1)
-                        .count());
+                store.jdbc().queryForObject("SELECT COUNT(*) FROM ds_incident WHERE cluster_id=? AND active=1", Long.class, id));
         result.put(
                 "pending_deliveries",
                 store.jdbc()
@@ -160,7 +162,7 @@ public class DolphinEnterpriseController {
             @RequestParam(required = false) String end) {
         project(id, project);
         DolphinRunSummary.validate(date, start, end);
-        Map<String, Object> result = (Map<String, Object>) dashboard(id);
+        Map<String, Object> result = dashboardData(id, project, date, start, end);
         List<Map<String, Object>> rows = (List<Map<String, Object>>) result.get("projects");
         result.put(
                 "project_options",
@@ -179,9 +181,6 @@ public class DolphinEnterpriseController {
                     rows.stream()
                             .filter(p -> project.equals(p.get("id")))
                             .collect(Collectors.toList());
-        List<Map<String, Object>> definitions = scoped(id, "workflow_definition", project),
-                runs = scoped(id, "workflow_instance", project),
-                tasks = scoped(id, "task_instance", project);
         List<Map<String, Object>> collection = (List<Map<String, Object>>) result.get("collection");
         Map<String, Boolean> fresh = new HashMap<>();
         for (Map<String, Object> lane : collection)
@@ -190,14 +189,7 @@ public class DolphinEnterpriseController {
         long online = 0, missing = 0, unknown = 0, taskDefinitions = 0;
         for (Map<String, Object> row : rows) {
             String code = row.get("id").toString();
-            List<Map<String, Object>> projectRuns =
-                    runs.stream()
-                            .filter(r -> code.equals(r.get("project_code")))
-                            .collect(Collectors.toList());
-            List<Map<String, Object>> defs =
-                    definitions.stream()
-                            .filter(r -> code.equals(r.get("project_code")))
-                            .collect(Collectors.toList());
+            List<Map<String,Object>> defs = store.entities(id, "workflow_definition", code);
             boolean inventory = row.get("online_count") != null,
                     runtime = row.get("workflow_statistics") != null;
             boolean complete =
@@ -241,25 +233,8 @@ public class DolphinEnterpriseController {
             row.put("coverage_start", coverage);
             row.put("collected_until", until);
             Map<String, Object> accounting =
-                    DolphinRunSummary.missing(defs, projectRuns, date, start, end, complete);
+                    DolphinRunSummary.missing(store, id, code, defs, date, start, end, complete);
             row.putAll(accounting);
-            row.put(
-                    "workflow_statistics",
-                    runtime
-                            ? statistics(DolphinRunSummary.filter(projectRuns, date, start, end))
-                            : null);
-            row.put(
-                    "task_statistics",
-                    runtime
-                            ? statistics(
-                                    DolphinRunSummary.filter(
-                                            tasks.stream()
-                                                    .filter(r -> code.equals(r.get("project_code")))
-                                                    .collect(Collectors.toList()),
-                                            date,
-                                            start,
-                                            end))
-                            : null);
             inventoryKnown &= inventory;
             runtimeKnown &= runtime;
             reliable &= complete;
@@ -276,16 +251,10 @@ public class DolphinEnterpriseController {
         result.put("project_count", known ? rows.size() : null);
         result.put("online_workflows", known && inventoryKnown ? online : null);
         result.put("task_definitions", known && inventoryKnown ? taskDefinitions : null);
-        result.put(
-                "workflow_statistics",
-                hasSuccess(id, "runtime") && runtimeKnown
-                        ? statistics(DolphinRunSummary.filter(runs, date, start, end))
-                        : null);
-        result.put(
-                "task_statistics",
-                hasSuccess(id, "runtime") && runtimeKnown
-                        ? statistics(DolphinRunSummary.filter(tasks, date, start, end))
-                        : null);
+        if (!runtimeKnown) {
+            result.put("workflow_statistics", null);
+            result.put("task_statistics", null);
+        }
         result.put("not_executed_workflows", known && reliable ? missing : null);
         result.put("unclassified_workflows", known ? unknown : null);
         result.put("execution_coverage_reliable", known && reliable);
@@ -335,14 +304,12 @@ public class DolphinEnterpriseController {
         return states;
     }
 
-    List<Map<String, Object>> projectRows(long id) {
+    List<Map<String, Object>> projectRows(long id, String project, String date, String start, String end) {
         List<Map<String, Object>> rows = scoped(id, "project", null);
         for (Map<String, Object> row : rows) {
             String code = row.get("id").toString();
-            List<Map<String, Object>> defs = store.entities(id, "workflow_definition", code),
-                    tasks = store.entities(id, "task_definition", code),
-                    runs = store.entities(id, "workflow_instance", code),
-                    taskRuns = store.entities(id, "task_instance", code);
+            if (!empty(project) && !project.equals(code)) continue;
+            List<Map<String, Object>> defs = store.entities(id, "workflow_definition", code);
             Map<String, Object> checkpoint = store.collection(id, "inventory:" + code);
             boolean known = checkpoint.get("last_success") != null;
             row.put("workflow_count", known ? defs.size() : null);
@@ -360,7 +327,7 @@ public class DolphinEnterpriseController {
                                     .filter(r -> "OFFLINE".equals(r.get("releaseState")))
                                     .count()
                             : null);
-            row.put("task_definition_count", known ? tasks.size() : null);
+            row.put("task_definition_count", known ? new DolphinRunQuery(store, id, "task_definition", code, "").count() : null);
             row.put(
                     "schedule_count",
                     known
@@ -377,22 +344,17 @@ public class DolphinEnterpriseController {
                             : null);
             boolean runtimeKnown =
                     store.collection(id, "runtime:" + code).get("last_success") != null;
-            row.put("workflow_statistics", runtimeKnown ? statistics(runs) : null);
-            row.put("task_statistics", runtimeKnown ? statistics(taskRuns) : null);
-            row.put(
-                    "etl_dates",
-                    taskRuns.stream()
-                            .map(r -> Objects.toString(r.get("etl_date"), ""))
-                            .filter(v -> !v.isEmpty())
-                            .distinct()
-                            .sorted()
-                            .collect(Collectors.toList()));
-            row.put(
-                    "last_run",
-                    runs.stream()
-                            .map(r -> Objects.toString(r.get("start_time"), ""))
-                            .max(String::compareTo)
-                            .orElse(""));
+            for (String kind : Arrays.asList("workflow", "task")) {
+                DolphinRunQuery query = new DolphinRunQuery(store, id, kind + "_instance", code, "");
+                query.filter(null, null, null, date, start, end);
+                row.put(kind + "_statistics", runtimeKnown ? query.statistics() : null);
+            }
+            row.put("etl_dates", store.jdbc().queryForList(
+                    "SELECT DISTINCT etl_date FROM ds_entity WHERE cluster_id=? AND kind='task_instance'"
+                    + " AND project_code=? AND etl_date<>'' ORDER BY etl_date", String.class, id, code));
+            row.put("last_run", store.jdbc().queryForObject(
+                    "SELECT COALESCE(MAX(start_time),'') FROM ds_entity WHERE cluster_id=?"
+                    + " AND kind='workflow_instance' AND project_code=?", String.class, id, code));
             Map<String,Object> projectConfig=new LinkedHashMap<>(store.config(id,code));
             projectConfig.put("contact_ids",contacts==null?Collections.emptyList():contacts.ids("DS_PROJECT",id+":"+code));
             row.put("config",projectConfig);
@@ -405,7 +367,7 @@ public class DolphinEnterpriseController {
     @GetMapping("/projects")
     public Object projects(@PathVariable long id) {
         api.require(id);
-        return projectRows(id);
+        return projectRows(id, null, null, null, null);
     }
 
     @GetMapping("/users")
@@ -419,28 +381,31 @@ public class DolphinEnterpriseController {
         return scoped(id, "authorization", project);
     }
 
+    @GetMapping("/names/metrics")
+    public Object nameMetrics(@PathVariable long id,HttpSession session) {admin(session);api.require(id);return names.metrics();}
+    @PostMapping("/names/refresh")
+    public Object refreshNames(@PathVariable long id,HttpSession session) {admin(session);api.require(id);names.refresh(id);return Collections.singletonMap("status","refreshed");}
     @GetMapping("/definitions")
     public Object definitions(
             @PathVariable long id,
             @RequestParam(required = false) String project,
-            @RequestParam(defaultValue = "workflow_definition") String kind) {
+            @RequestParam(defaultValue = "workflow_definition") String kind,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(name="page_size",defaultValue = "20") int pageSize) {
         if (!Arrays.asList("workflow_definition", "task_definition").contains(kind))
             throw new IllegalArgumentException("Invalid definition kind");
-        List<Map<String, Object>> definitions = scoped(id, kind, project);
-        Map<String, String> latest = new HashMap<>();
-        for (Map<String, Object> instance : scoped(id, "workflow_instance", project)) {
-            String code = Objects.toString(instance.get("definition_code"), ""),
-                    at = Objects.toString(instance.get("start_time"), "");
-            if (at.compareTo(latest.getOrDefault(code, "")) > 0) latest.put(code, at);
-        }
-        for (Map<String, Object> row : definitions)
-            row.put(
-                    "last_collected_run",
-                    latest.get(
-                            Objects.toString(
-                                    row.get("definition_code"),
-                                    Objects.toString(row.get("id"), ""))));
-        return definitions;
+        project(id, project);
+        String scope = Objects.toString(api.config(api.require(id)).get("project_codes"), "");
+        DolphinRunQuery definitions = new DolphinRunQuery(store, id, kind, project, scope);
+        int size = Math.max(1, Math.min(200, pageSize));
+        List<Map<String,Object>> items = definitions.definitionPage(size, (long) (Math.max(1, page) - 1) * size);
+        Map<String,String> latest = new DolphinRunQuery(store, id, "workflow_instance", project, scope).latestRuns(items);
+        for (Map<String,Object> row : items)
+            row.put("last_collected_run", latest.get(Objects.toString(
+                    row.get("definition_code"), Objects.toString(row.get("id"), ""))));
+        DolphinNames.localDescriptions(store, id, items, "workflow_definition".equals(kind));
+        if(names!=null)names.enrich(id,items,true);
+        Map<String,Object> response=new LinkedHashMap<>();response.put("items",items);response.put("total",definitions.count());return response;
     }
 
     @GetMapping("/instances")
@@ -465,38 +430,18 @@ public class DolphinEnterpriseController {
                 && !empty(end)
                 && DolphinCollector.parse(start).isAfter(DolphinCollector.parse(end)))
             throw new IllegalArgumentException("Start time must not follow end time");
-        List<Map<String, Object>> rows =
-                scoped(id, kind, project).stream()
-                        .filter(r -> empty(workflow) || workflow.equals(r.get("definition_code")))
-                        .filter(r -> empty(task) || task.equals(r.get("task_code")))
-                        .filter(r -> matchesState(r, state))
-                        .filter(r -> empty(date) || date.equals(r.get("etl_date")))
-                        .filter(
-                                r ->
-                                        empty(start)
-                                                || Objects.toString(r.get("start_time"), "")
-                                                                .compareTo(start.replace('T', ' '))
-                                                        >= 0)
-                        .filter(
-                                r ->
-                                        empty(end)
-                                                || Objects.toString(r.get("start_time"), "")
-                                                                .compareTo(end.replace('T', ' '))
-                                                        <= 0)
-                        .sorted(
-                                Comparator.comparing(
-                                                (Map<String, Object> r) ->
-                                                        Objects.toString(r.get("start_time"), ""))
-                                        .reversed())
-                        .collect(Collectors.toList());
+        project(id, project);
+        String scope = Objects.toString(api.config(api.require(id)).get("project_codes"), "");
+        DolphinRunQuery query = new DolphinRunQuery(store, id, kind, project, scope);
+        query.filter(workflow, task, state, date, start, end);
+        Map<String,Object> stats = query.statistics();
+        int total = (int) stats.get("total");
         int size = Math.max(1, Math.min(200, pageSize)),
-                p = Math.max(1, Math.min(page, Math.max(1, (rows.size() + size - 1) / size))),
-                from = (p - 1) * size;
-        List<Map<String, Object>> items =
-                rows.subList(Math.min(from, rows.size()), Math.min(from + size, rows.size()));
+                p = Math.max(1, Math.min(page, Math.max(1, (total + size - 1) / size)));
+        List<Map<String,Object>> items = query.page(size, (p - 1) * size);
         Map<String, List<Map<String, Object>>> children = new HashMap<>();
         if ("workflow_instance".equals(kind))
-            for (Map<String, Object> child : scoped(id, "task_instance", project))
+            for (Map<String,Object> child : new DolphinRunQuery(store, id, "task_instance", project, scope).children(items))
                 children.computeIfAbsent(
                                 Objects.toString(child.get("workflow_instance_id"), ""),
                                 k -> new ArrayList<>())
@@ -543,6 +488,8 @@ public class DolphinEnterpriseController {
                 row.put("running_nodes", nodes);
             }
         }
+        DolphinNames.localDescriptions(store, id, items, false);
+        if(names!=null) names.enrich(id,items,false);
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("items", items);
         response.put(
@@ -552,59 +499,21 @@ public class DolphinEnterpriseController {
                                         project == null || project.isEmpty()
                                                 ? "runtime"
                                                 : "runtime:" + project)
-                                || !rows.isEmpty()
-                        ? rows.size()
+                                || total > 0
+                        ? total
                         : null);
         response.put("page", p);
         response.put("page_size", size);
-        response.put("statistics", statistics(rows));
+        response.put("statistics", stats);
         response.put("collection", collectionStates(id));
         return response;
     }
 
     @GetMapping("/business-dates")
     public Object dates(@PathVariable long id, @RequestParam(required = false) String project) {
-        Map<String, List<Map<String, Object>>> groups = new TreeMap<>();
-        for (Map<String, Object> row : scoped(id, "task_instance", project))
-            groups.computeIfAbsent(
-                            Objects.toString(row.get("etl_date"), "").isEmpty()
-                                    ? "UNKNOWN"
-                                    : row.get("etl_date").toString(),
-                            k -> new ArrayList<>())
-                    .add(row);
-        List<Map<String, Object>> result = new ArrayList<>();
-        groups.forEach(
-                (date, rows) -> {
-                    Map<String, Object> r = new LinkedHashMap<>(statistics(rows));
-                    r.put("etl_date", date);
-                    Map<String, Map<String, Object>> latest = new HashMap<>();
-                    for (Map<String, Object> row : rows) {
-                        String key =
-                                row.get("project_code")
-                                        + ":"
-                                        + row.get("definition_code")
-                                        + ":"
-                                        + row.get("task_code");
-                        Map<String, Object> old = latest.get(key);
-                        if (old == null
-                                || Objects.toString(row.get("start_time"), "")
-                                                .compareTo(
-                                                        Objects.toString(old.get("start_time"), ""))
-                                        >= 0) latest.put(key, row);
-                    }
-                    Map<String, Object> logical = statistics(new ArrayList<>(latest.values()));
-                    r.put("latest_attempt_statistics", logical);
-                    r.put("retry_attempts", rows.size() - latest.size());
-                    r.put(
-                            "completion_rate",
-                            "UNKNOWN".equals(date) || latest.isEmpty()
-                                    ? null
-                                    : 100.0
-                                            * ((Number) logical.get("success")).doubleValue()
-                                            / latest.size());
-                    result.add(r);
-                });
-        return result;
+        project(id, project);
+        String scope = Objects.toString(api.config(api.require(id)).get("project_codes"), "");
+        return new DolphinRunQuery(store, id, "task_instance", project, scope).dates();
     }
 
     @GetMapping("/nodes/{node}/history")
@@ -751,27 +660,11 @@ public class DolphinEnterpriseController {
     }
 
     public static Map<String, Object> statistics(List<Map<String, Object>> rows) {
-        Map<String, Object> r = new LinkedHashMap<>();
-        int success = 0, failed = 0, running = 0, waiting = 0, other = 0, unknown = 0;
-        for (Map<String, Object> row : rows) {
-            String state = Objects.toString(row.get("state"), "");
-            if (DolphinAlerts.success(row)) success++;
-            else if ("FAILURE".equals(state)) failed++;
-            else if ("RUNNING_EXECUTION".equals(state)) running++;
-            else if (DolphinCollector.ACTIVE.contains(state)) waiting++;
-            else other++;
-            if (Objects.toString(row.get("etl_date"), "").isEmpty()) unknown++;
-        }
-        r.put("total", rows.size());
-        r.put("success", success);
-        r.put("failed", failed);
-        r.put("running", running);
-        r.put("waiting", waiting);
-        r.put("other", other);
-        r.put("active", running + waiting);
-        r.put("unfinished", rows.size() - success);
-        r.put("unknown_business_date", unknown);
-        return r;
+        DolphinRunQuery.Counts counts = new DolphinRunQuery.Counts();
+        for (Map<String,Object> row : rows)
+            counts.add(Objects.toString(row.get("state"), ""), 1,
+                    Objects.toString(row.get("etl_date"), "").isEmpty() ? 1 : 0);
+        return counts.result();
     }
 
     @ExceptionHandler({IllegalArgumentException.class, java.time.DateTimeException.class})

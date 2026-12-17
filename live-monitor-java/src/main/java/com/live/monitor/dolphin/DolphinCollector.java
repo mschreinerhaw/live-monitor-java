@@ -89,6 +89,11 @@ public class DolphinCollector {
                 enqueue(s, false);
     }
 
+    static long retryDelay(int seconds, Map<String, Object> previous) {
+        int failures = DolphinAlerts.integer(previous, "failures");
+        return Math.max(seconds, Math.min(900L, (long) seconds << Math.min(6, Math.max(0, failures))));
+    }
+
     public void enqueue(MonitorService s, boolean force) {
         Map<String, Object> c = api.config(s);
         for (String lane : Arrays.asList("inventory", "users", "runtime", "resources")) {
@@ -103,14 +108,17 @@ public class DolphinCollector {
             String last = Objects.toString(previous.get("last_attempt"), "");
             if (!force
                     && !last.isEmpty()
-                    && parse(last).plusSeconds(seconds).isAfter(MonitorTime.now())) continue;
+                    && parse(last).plusSeconds(retryDelay(seconds, previous)).isAfter(MonitorTime.now())) continue;
             String key = s.id + ":" + lane;
             if (!running.add(key)) continue;
             try {
                 workers.execute(
                         () -> {
                             try {
-                                collect(s, lane);
+                                // A connection can be removed while waiting in the worker queue.
+                                MonitorService current = services.findById(s.id);
+                                if (current != null && "dolphinscheduler".equals(current.serviceType))
+                                    collect(current, lane);
                             } finally {
                                 running.remove(key);
                             }
@@ -137,9 +145,6 @@ public class DolphinCollector {
                             && checkpoint.get("watermark").toString().compareTo(watermark) < 0)
                         watermark = checkpoint.get("watermark").toString();
             store.success(service.id, lane, watermark);
-            if ("runtime".equals(lane))
-                store.retain(
-                        service.id, setting(api.config(service), "retention_days", 90, 1, 3650));
         } catch (Exception ex) {
             store.failure(service.id, lane, ex.getClass().getSimpleName() + ": " + ex.getMessage());
             org.slf4j.LoggerFactory.getLogger(DolphinCollector.class)
@@ -148,6 +153,15 @@ public class DolphinCollector {
                             service.id,
                             lane,
                             ex);
+        }
+        // Partial runtime failures must not disable history expiration.
+        try {
+            if ("runtime".equals(lane))
+                store.retain(
+                        service.id, setting(api.config(service), "retention_days", 90, 1, 3650));
+        } catch (Exception ex) {
+            org.slf4j.LoggerFactory.getLogger(DolphinCollector.class)
+                    .warn("DolphinScheduler retention failed for cluster {}", service.id, ex);
         }
         try {
             alerts.evaluate(service, lane);
@@ -178,7 +192,14 @@ public class DolphinCollector {
     }
 
     List<JsonNode> pages(MonitorService service, String path, Map<String, String> params) {
-        return api.all(service, path, params, System.nanoTime() + TimeUnit.MINUTES.toNanos(5));
+        // Discard large DAGs, parameters and logs before fetching the next page.
+        Set<String> fields = Collections.emptySet();
+        if (path.endsWith("/process-instances"))
+            fields = new HashSet<>(Arrays.asList("id", "state", "runTimes", "endTime"));
+        else if (path.endsWith("/process-definition"))
+            fields = new HashSet<>(Arrays.asList("code", "name", "description", "version", "releaseState",
+                    "scheduleReleaseState", "userName", "updateTime", "timeout"));
+        return api.all(service, path, params, System.nanoTime() + TimeUnit.MINUTES.toNanos(5), fields);
     }
 
     List<JsonNode> projects(MonitorService service) {
@@ -217,8 +238,10 @@ public class DolphinCollector {
             try {
                 List<Map<String, Object>> definitions = new ArrayList<>(),
                         tasks = new ArrayList<>();
-                List<Map<String, Object>> cachedTasks =
-                        store.entities(s.id, "task_definition", code);
+                Map<String,List<Map<String,Object>>> cachedTasks = new HashMap<>();
+                for (Map<String,Object> task : store.entities(s.id, "task_definition", code))
+                    cachedTasks.computeIfAbsent(Objects.toString(task.get("definition_code"), ""),
+                            k -> new ArrayList<>()).add(task);
                 for (JsonNode n :
                         pages(
                                 s,
@@ -229,6 +252,7 @@ public class DolphinCollector {
                             fields(
                                     n,
                                     "name",
+                                    "description",
                                     "version",
                                     "releaseState",
                                     "scheduleReleaseState",
@@ -246,8 +270,8 @@ public class DolphinCollector {
                             && parse(old.get("detail_synced_at").toString())
                                     .plusHours(1)
                                     .isAfter(MonitorTime.now())) {
-                        for (Map<String, Object> task : cachedTasks)
-                            if (workflow.equals(task.get("definition_code"))) tasks.add(task);
+                        if (!n.has("description")) row.put("description", old.get("description"));
+                        tasks.addAll(cachedTasks.getOrDefault(workflow, Collections.emptyList()));
                         row.put("task_count", old.get("task_count"));
                         row.put("detail_synced_at", old.get("detail_synced_at"));
                     } else {
@@ -256,6 +280,9 @@ public class DolphinCollector {
                                         s,
                                         "/projects/" + code + "/process-definition/" + workflow,
                                         Collections.emptyMap());
+                        if (!n.has("description"))
+                            row.put("description", detail.path("processDefinition").path("description")
+                                    .asText(detail.path("description").asText("")));
                         JsonNode list = detail.path("taskDefinitionList");
                         if (!list.isArray())
                             throw new IllegalStateException(
@@ -401,7 +428,7 @@ public class DolphinCollector {
                         instances.put(n.path("id").asText(), n);
                 // Active instances retain their identity even when their start falls outside the
                 // incremental window.
-                for (Map<String, Object> old : store.entities(s.id, "workflow_instance", code))
+                for (Map<String, Object> old : store.alertCandidates(s.id, "workflow_instance", code, false))
                     if (ACTIVE.contains(old.get("state"))
                             && !instances.containsKey(old.get("id"))) {
                         String id = old.get("id").toString();
@@ -453,6 +480,7 @@ public class DolphinCollector {
                     JsonNode list = data.isArray() ? data : data.path("taskList");
                     if (!list.isArray())
                         throw new IllegalStateException("Unsupported task instance response");
+                    int firstTask = tasks.size();
                     for (JsonNode n : list) {
                         Map<String, Object> task = api.instance(n);
                         task.put("project_code", code);
@@ -476,7 +504,7 @@ public class DolphinCollector {
                     if (date.isEmpty() && list.size() > 0) {
                         Set<String> knownDates = new HashSet<>();
                         int known = 0;
-                        for (Map<String, Object> task : tasks)
+                        for (Map<String, Object> task : tasks.subList(firstTask, tasks.size()))
                             if (id.equals(task.get("workflow_instance_id"))
                                     && !Objects.toString(task.get("etl_date"), "").isEmpty()) {
                                 knownDates.add(task.get("etl_date").toString());
@@ -488,7 +516,7 @@ public class DolphinCollector {
                         }
                     }
                     List<String> reasons = new ArrayList<>();
-                    for (Map<String, Object> task : tasks)
+                    for (Map<String, Object> task : tasks.subList(firstTask, tasks.size()))
                         if (id.equals(task.get("workflow_instance_id"))
                                 && "FAILURE".equals(task.get("state"))) {
                             String reason = "上游实例未提供失败原因，请查看任务日志";
